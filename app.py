@@ -17,12 +17,14 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import sqlite3
 
 import streamlit as st
 import streamlit.components.v1 as components
 
 import agent_brain as ab
+from barcode_lookup import lookup_barcode
 
 # ---------------------------------------------------------------------------
 # 页面配置
@@ -52,8 +54,11 @@ STR = {
         "upload_label": "选择物品或配料表照片",
         "scan_label": "用摄像头扫描物品或配料表",
         "camera_toggle": "启用摄像头",
-        "camera_off_hint": "摄像头已关闭；需要扫码时再打开。",
-        "ocr_ok": "已识别文字并填入下方输入框。",
+        "ocr_ok": "已提取商品信息并填入下方输入框。",
+        "ocr_loading": "正在识别图片…",
+        "ocr_barcode": "识别到条形码：",
+        "barcode_miss": "条形码未在商品库中找到，请补充商品名称或配料表。",
+        "barcode_web": "条形码未精确匹配商品库，已加入网络商品线索。",
         "ocr_none": "未识别到文字，请调整角度或改用文本输入。",
         "ocr_noengine": "当前环境未启用 OCR，请改用文本输入。",
         "ocr_err": "OCR 识别出错：",
@@ -100,8 +105,11 @@ STR = {
         "upload_label": "Choose a photo of the item or ingredient label",
         "scan_label": "Scan the item or ingredient label with camera",
         "camera_toggle": "Enable camera",
-        "camera_off_hint": "Camera is off. Turn it on to scan.",
-        "ocr_ok": "Recognized the text and filled it into the box below.",
+        "ocr_ok": "Extracted product info and filled the box below.",
+        "ocr_loading": "Recognizing image…",
+        "ocr_barcode": "Barcode detected: ",
+        "barcode_miss": "Barcode not found in product databases; please add the product name or ingredient label.",
+        "barcode_web": "Barcode not matched exactly; web product clues were added.",
         "ocr_none": "No text recognized. Try again or type it manually.",
         "ocr_noengine": "OCR is not available here; please type instead.",
         "ocr_err": "OCR error: ",
@@ -190,6 +198,44 @@ html, body, [class*="css"] {
 .stButton>button:hover, .stFormSubmitButton>button:hover {background:#C2410C; color:#fff;}
 .stButton>button:focus-visible, .stFormSubmitButton>button:focus-visible {
                   outline:3px solid #1E3A8A; outline-offset:2px;}
+/* 摄像头：固定 16:9 画面，避免先竖屏再横屏的跳变 */
+[data-testid="stCameraInput"] {max-width: 640px; margin: 0 auto;}
+[data-testid="stCameraInput"] video {
+  width: 100% !important; aspect-ratio: 16 / 9; height: auto !important;
+  object-fit: cover; background: #000; border-radius: 10px;}
+
+/* 摄像头权限态：与左侧上传框同高（68px），文字居中 */
+[data-testid="stCameraInput"]:has(a[href*="enable-camera"]) [data-testid="stCameraInputWebcamComponent"] {
+  height: 68px !important; min-height: 68px !important; display: flex !important;
+  align-items: center !important; justify-content: center !important;}
+[data-testid="stCameraInput"]:has(a[href*="enable-camera"]) [data-testid="stCameraInputWebcamComponent"] > div {
+  height: 68px !important; min-height: 68px !important; aspect-ratio: auto !important;
+  display: flex !important; flex-direction: column !important;
+  align-items: center !important; justify-content: center !important;
+  border-radius: 8px !important;}
+[data-testid="stCameraInput"]:has(a[href*="enable-camera"]) svg {display: none !important;}
+[data-testid="stCameraInput"]:has(a[href*="enable-camera"]) p {
+  margin: 0 !important; font-size: 13px !important; line-height: 1.35 !important;
+  text-align: center !important;}
+[data-testid="stCameraInput"]:has(a[href*="enable-camera"]) a {
+  font-size: 12px !important; text-align: center !important;}
+[data-testid="stCameraInputButton"]:disabled {display: none !important;}
+
+/* 生成通行证时的加载卡 */
+.loading-card {border-radius:18px; padding:26px 24px; margin:6px 0 18px; text-align:center;
+  min-height:240px; display:flex; flex-direction:column; align-items:center; justify-content:center;
+  background:#F8FAFC; border:2px solid #DBEAFE; box-shadow:0 6px 18px rgba(30,58,138,.06);}
+.loading-dots span {display:inline-block; width:9px; height:9px; margin:0 4px; border-radius:50%;
+  background:#1E3A8A; animation:l-dot 1s infinite ease-in-out;}
+.loading-dots span:nth-child(2){animation-delay:.15s}
+.loading-dots span:nth-child(3){animation-delay:.3s}
+.loading-text {margin-top:12px; color:#1E3A8A; font-weight:600; font-size:15px;}
+.loading-bar {height:6px; width:100%; margin-top:16px; border-radius:3px;
+  background:linear-gradient(90deg,#DBEAFE,#93C5FD,#DBEAFE); background-size:200% 100%;
+  animation:l-bar 1.2s linear infinite;}
+@keyframes l-dot {0%,80%,100%{transform:scale(.6);opacity:.4}40%{transform:scale(1);opacity:1}}
+@keyframes l-bar {0%{background-position:200% 0}100%{background-position:-200% 0}}
+@media (prefers-reduced-motion: reduce){.loading-dots span,.loading-bar{animation:none;}}
 """
 st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
 
@@ -247,49 +293,347 @@ def ocr_engine():
         return None
 
 
-def ocr_text(img_bytes: bytes) -> str:
+OCR_EXCLUDE_KEYS = ("地址", "電話", "电话", "tel", "email", "网址", "website", "经销商",
+                    "distributor", "manufacturer", "生产商", "made in", "备案", "批准文号",
+                    "客服", "www.", "@", "营业")
+OCR_PRODUCT_SUFFIX = ("薄脆", "饼干", "曲奇", "薯片", "巧克力", "糖果", "面包", "蛋糕",
+                      "糕点", "糕", "派", "酥", "脆", "饮料", "罐头", "果脯", "蜜饯",
+                      "坚果", "肉干", "肉松", "辣条", "零食")
+OCR_KEEP_KEYS = ("配料", "成份", "成分", "ingredient", "净重", "净含量", "致敏", "过敏",
+                 "allergen", "小麦粉", "面粉", "白砂糖", "糖", "植物油", "起酥油", "奶油",
+                 "黄油", "鸡蛋", "蛋", "牛奶", "乳粉", "奶", "坚果", "花生", "巴旦木",
+                 "杏仁", "可可", "淀粉", "食盐", "盐", "香精", "谷氨酸钠", "果仁", "果脯",
+                 "肉", "鱼", "虾", "蟹", "种子", "燕窝", "活体", "生鲜", "水果", "蔬菜")
+
+
+def _clean_line(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def decode_barcodes(img_bytes: bytes) -> list:
+    """识别图片中的条形码/二维码，返回文本列表。"""
+    try:
+        import zxingcpp
+        from PIL import Image
+        img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        codes = []
+        for r in zxingcpp.read_barcodes(img):
+            txt = (getattr(r, "text", "") or "").strip()
+            if txt and txt not in codes:
+                codes.append(txt)
+        return codes
+    except Exception:
+        return []
+
+
+def build_ocr_summary(items: list, codes: list) -> str:
+    """从 OCR 行中提炼：商品名称 + 配料/致敏/净重等判定相关内容，过滤地址电话等噪音。"""
+    lines = []
+    for box, text, score in items:
+        txt = _clean_line(text)
+        if not txt:
+            continue
+        ys = [p[1] for p in box]
+        lines.append((txt, max(ys) - min(ys), float(score or 0)))
+    if not lines and not codes:
+        return ""
+
+    cands = [(t, h) for t, h, _ in lines
+             if 2 <= len(t) <= 24
+             and not any(x.lower() in t.lower() for x in OCR_EXCLUDE_KEYS)
+             and not re.search(r"www\.|@|\d{6,}", t)]
+    suff = [(t, h) for t, h in cands if any(k in t for k in OCR_PRODUCT_SUFFIX)]
+    name = max(suff or cands, key=lambda x: x[1])[0] if (suff or cands) else ""
+
+    relevant = []
+    for t, h, _ in lines:
+        if t == name:
+            continue
+        if any(x.lower() in t.lower() for x in OCR_EXCLUDE_KEYS):
+            continue
+        if any(k.lower() in t.lower() for k in OCR_KEEP_KEYS):
+            relevant.append(t)
+    dedup = []
+    for x in relevant:
+        if x not in dedup:
+            dedup.append(x)
+
+    parts = []
+    if name:
+        parts.append(name)
+    if codes:
+        parts.append("条形码：" + " / ".join(codes[:3]))
+    parts.extend(dedup[:5])
+    return "；".join(parts)[:400]
+
+
+def _merge_barcode_info(ocr_summary: str, codes: list, info: dict | None) -> str:
+    """把条形码查到的商品名/配料与 OCR 摘要合并，避免重复。"""
+    parts = []
+    ocr_name = ocr_summary.split("；", 1)[0] if ocr_summary else ""
+    if info:
+        name = (info.get("name") or "").strip()
+        if name:
+            parts.append(name)
+        elif ocr_name:
+            parts.append(ocr_name)
+        if info.get("brand"):
+            parts.append("品牌：" + info["brand"])
+        if info.get("ingredients"):
+            parts.append("配料：" + info["ingredients"][:220])
+        if info.get("clues"):
+            parts.append("商品线索：" + "；".join(info["clues"])[:220])
+        if not info.get("ingredients") and ocr_summary:
+            rest = ocr_summary.split("；", 1)[1] if "；" in ocr_summary else ""
+            if rest:
+                parts.append(rest)
+    elif ocr_summary:
+        parts.append(ocr_summary)
+    if codes:
+        parts.append("条形码：" + " / ".join(codes[:3]))
+    out = []
+    for p in parts:
+        if p and p not in out:
+            out.append(p)
+    return "；".join(out)[:500]
+
+
+def ocr_analyze(img_bytes: bytes):
     engine = ocr_engine()
+    codes = decode_barcodes(img_bytes)
+    info = lookup_barcode(codes[0]) if codes else None
     if engine is None:
-        return "__NOENGINE__"
+        if codes:
+            return _merge_barcode_info("", codes, info), codes, "", info
+        return "__NOENGINE__", codes, "", info
     try:
         import numpy as np
         from PIL import Image
         img = np.array(Image.open(io.BytesIO(img_bytes)).convert("RGB"))
         result, _ = engine(img)
-        if not result:
-            return ""
-        return " ".join(line[1] for line in result).strip()
+        items = result or []
+        full = " ".join(_clean_line(line[1]) for line in items).strip()
+        ocr_summary = build_ocr_summary(items, [])
+        return _merge_barcode_info(ocr_summary, codes, info), codes, full, info
     except Exception as exc:
-        return "__ERR__" + type(exc).__name__
+        return "__ERR__" + type(exc).__name__, codes, "", info
 
 
 def ingest_image(img_bytes: bytes, t: dict) -> None:
-    """OCR 识别图片文字并填入输入框（同一张图去重，避免重复追加）。"""
+    """识图 → 商品名称/配料/致敏等判定相关信息 + 条形码商品查询，填入输入框（同图去重）。"""
     h = hashlib.md5(img_bytes).hexdigest()
     if st.session_state.get("_ocr_hash") == h:
         return
     st.session_state["_ocr_hash"] = h
-    text = ocr_text(img_bytes)
-    if text == "__NOENGINE__":
+    with st.spinner(t["ocr_loading"]):
+        summary, codes, full, info = ocr_analyze(img_bytes)
+    if summary == "__NOENGINE__":
         st.warning(t["ocr_noengine"])
         return
-    if text.startswith("__ERR__"):
-        st.error(t["ocr_err"] + text[len("__ERR__"):])
+    if summary.startswith("__ERR__"):
+        st.error(t["ocr_err"] + summary[len("__ERR__"):])
         return
-    if not text:
+    if not summary:
         st.warning(t["ocr_none"])
         return
-    base = (st.session_state.get("desc_box") or "").strip()
-    st.session_state["desc_box"] = (base + "\n" + text).strip() if base else text
-    st.success(t["ocr_ok"])
+    st.session_state["desc_box"] = summary
+    st.session_state["_ocr_full"] = full
+    msg = t["ocr_ok"]
+    if info and info.get("source") == "Open Food Facts":
+        msg += "（Open Food Facts）"
+    if codes:
+        msg += " " + t["ocr_barcode"] + " / ".join(codes[:3])
+    st.success(msg)
+    if codes:
+        has_product = bool(info and (info.get("name") or info.get("ingredients")))
+        if not has_product and info and info.get("clues"):
+            st.info(t["barcode_web"])
+        elif not has_product:
+            st.warning(t["barcode_miss"])
+
+
+def animate_ui() -> None:
+    """GSAP 动效（不改变任何样式，仅 opacity/transform/数字滚动），尊重减少动效。
+
+    注意：把动画逻辑注入父页面自身执行，避免组件 iframe 被 Streamlit 重渲染后失效。
+    """
+    bootstrap = """
+    <script>
+    (function () {
+      var w = window.parent, doc = w.document;
+      if (w.__stAnimInstalled) return;
+      w.__stAnimInstalled = true;
+
+      function parentAnimator() {
+        var w = window, doc = document;
+        var reduced = w.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        var P = w.__stAnim || (w.__stAnim = {obs: null, queued: false});
+
+        function mark(el) { el.setAttribute('data-anim', '1'); }
+        function seen(el) { return el.getAttribute('data-anim') === '1'; }
+
+        function ensureGsap(cb) {
+          if (w.gsap) { cb(); return; }
+          if (w.__stGsapLoading) { (w.__stGsapCbs || (w.__stGsapCbs = [])).push(cb); return; }
+          w.__stGsapLoading = true;
+          w.__stGsapCbs = [cb];
+          var s = doc.createElement('script');
+          s.src = 'https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js';
+          s.onload = function () {
+            w.__stGsapLoading = false;
+            (w.__stGsapCbs || []).forEach(function (f) { try { f(); } catch (e) {} });
+            w.__stGsapCbs = [];
+          };
+          s.onerror = function () { w.__stGsapLoading = false; };
+          doc.head.appendChild(s);
+        }
+
+        function animateAll() {
+          if (!w.gsap) return;
+          var g = w.gsap;
+
+          // 标题只进场一次
+          var title = doc.querySelector('.app-title');
+          var sub = doc.querySelector('.app-sub');
+          if (title && !w.__stAnimTitleDone) {
+            w.__stAnimTitleDone = true;
+            if (reduced) {
+              g.set([title].concat(sub ? [sub] : []), { opacity: 1, y: 0 });
+            } else {
+              g.fromTo(title, { opacity: 0, y: 10 },
+                { opacity: 1, y: 0, duration: 0.45, ease: 'power2.out' });
+              if (sub) g.fromTo(sub, { opacity: 0, y: 8 },
+                { opacity: 1, y: 0, duration: 0.45, delay: 0.05, ease: 'power2.out' });
+            }
+            w.setTimeout(function () {
+              try { g.set([title].concat(sub ? [sub] : []), { opacity: 1, y: 0 }); } catch (e) {}
+            }, 1200);
+          }
+
+          // 通行证卡片：轻微上浮 + 缩放进场
+          var pass = doc.querySelector('.pass');
+          if (pass && !seen(pass)) {
+            mark(pass);
+            if (reduced) g.set(pass, { opacity: 1, scale: 1, y: 0 });
+            else g.fromTo(pass, { opacity: 0, scale: 0.96, y: 18 },
+              { opacity: 1, scale: 1, y: 0, duration: 0.5, ease: 'power3.out' });
+            w.setTimeout(function () { try { g.set(pass, { opacity: 1, scale: 1, y: 0 }); } catch (e) {} }, 1200);
+          }
+
+          // 碳排 / 平替卡：依次淡入
+          var cards = Array.prototype.filter.call(
+            doc.querySelectorAll('.carbon, .alt'), function (el) { return !seen(el); });
+          if (cards.length) {
+            cards.forEach(mark);
+            if (reduced) g.set(cards, { opacity: 1, y: 0 });
+            else g.fromTo(cards, { opacity: 0, y: 14 },
+              { opacity: 1, y: 0, duration: 0.4, stagger: 0.08, delay: 0.08, ease: 'power2.out' });
+            w.setTimeout(function () { try { g.set(cards, { opacity: 1, y: 0 }); } catch (e) {} }, 1200);
+          }
+
+          // 错误提示 / 提示条 / 相机画面：淡入
+          ['.input-error', '[data-testid="stCameraInput"]', '[data-testid="stAlert"]']
+            .forEach(function (sel) {
+              Array.prototype.forEach.call(doc.querySelectorAll(sel), function (el) {
+                if (seen(el)) return;
+                mark(el);
+                if (reduced) { g.set(el, { opacity: 1, y: 0, scale: 1 }); return; }
+                g.fromTo(el, { opacity: 0, y: 8, scale: 0.99 },
+                  { opacity: 1, y: 0, scale: 1, duration: 0.35, ease: 'power2.out' });
+                w.setTimeout(function () { try { g.set(el, { opacity: 1, y: 0, scale: 1 }); } catch (e) {} }, 1200);
+              });
+            });
+
+          // 摄像头授权成功后：视频画面淡入（权限框→视频的过渡）
+          (function watchCameraVideo() {
+            var cin = doc.querySelector('[data-testid="stCameraInput"]');
+            if (!cin || P.camTimer) return;
+            P.camTimer = w.setInterval(function () {
+              var c = doc.querySelector('[data-testid="stCameraInput"]');
+              if (!c) { w.clearInterval(P.camTimer); P.camTimer = null; return; }
+              var vbox = c.querySelector('[data-testid="stCameraInputWebcamStyledBox"]');
+              if (!vbox || seen(vbox)) return;
+              var visible = getComputedStyle(vbox).display !== 'none'
+                && vbox.getBoundingClientRect().height > 1;
+              if (!visible) return;
+              mark(vbox);
+              if (reduced) g.set(vbox, { opacity: 1, scale: 1 });
+              else g.fromTo(vbox, { opacity: 0, scale: 0.985 },
+                { opacity: 1, scale: 1, duration: 0.35, ease: 'power2.out' });
+              w.setTimeout(function () {
+                try { g.set(vbox, { opacity: 1, scale: 1 }); } catch (e) {}
+              }, 900);
+              w.clearInterval(P.camTimer); P.camTimer = null;
+            }, 250);
+          })();
+
+          // 碳排数字滚动（保留原小数位与单位）
+          Array.prototype.forEach.call(doc.querySelectorAll('.carbon-value'), function (el) {
+            if (seen(el)) return;
+            mark(el);
+            if (reduced) return;
+            var m = (el.textContent || '').trim().match(/^([\d.]+)([\s\S]*)$/);
+            if (!m) return;
+            var orig = m[1], suffix = m[2] || '', target = parseFloat(orig);
+            if (!isFinite(target)) return;
+            var dec = (orig.split('.')[1] || '').length;
+            var o = { v: 0 };
+            el.textContent = '0' + suffix;
+            g.to(o, { v: target, duration: 0.6, ease: 'power1.out',
+              onUpdate: function () { el.textContent = o.v.toFixed(dec) + suffix; } });
+            w.setTimeout(function () { el.textContent = orig + suffix; }, 900);
+          });
+
+          // 按钮按压反馈（只加 transform，不改样式）
+          Array.prototype.forEach.call(
+            doc.querySelectorAll('.stButton button, .stFormSubmitButton button'),
+            function (btn) {
+              if (btn.getAttribute('data-anim-press')) return;
+              btn.setAttribute('data-anim-press', '1');
+              if (reduced) return;
+              var q = g.quickTo(btn, 'scale', { duration: 0.12, ease: 'power2.out' });
+              btn.addEventListener('pointerdown', function () { q(0.97); });
+              btn.addEventListener('pointerup', function () { q(1); });
+              btn.addEventListener('pointerleave', function () { q(1); });
+            });
+        }
+
+        function schedule() {
+          if (P.queued) return;
+          P.queued = true;
+          // 用 setTimeout 而非 rAF：后台/隐藏标签页下 rAF 会被暂停
+          w.setTimeout(function () { P.queued = false; animateAll(); }, 20);
+        }
+
+        ensureGsap(schedule);
+        if (P.obs) { try { P.obs.disconnect(); } catch (e) {} }
+        P.obs = new w.MutationObserver(schedule);
+        P.obs.observe(doc.body, { childList: true, subtree: true });
+        schedule();
+        w.setTimeout(schedule, 250);
+        w.setTimeout(schedule, 900);
+        w.setTimeout(schedule, 1800);
+      }
+
+      var s = doc.createElement('script');
+      s.textContent = '(' + parentAnimator.toString() + ')();';
+      doc.head.appendChild(s);
+    })();
+    </script>
+    """
+    components.html(bootstrap, height=0)
 
 
 def localize_native(lang: str) -> None:
     """汉化 Streamlit 内置控件文案（摄像头授权、上传按钮等无法直接配置的英文）。"""
     mapping = {} if lang == "en" else {
-        "This app would like to use your camera.": "此应用需要使用摄像头。",
+        "This app would like to use your camera.": "此功能需要使用摄像头。",
         "Learn how to allow access.": "了解如何授权使用摄像头。",
         "Take Photo": "拍照",
+        "Clear photo": "重新拍照",
+        "Clear Photo": "重新拍照",
+        "Retake photo": "重新拍照",
+        "Retake Photo": "重新拍照",
         "Drag and drop file here": "将文件拖到此处",
         "Browse files": "浏览文件",
         "Add files": "添加文件",
@@ -479,13 +823,13 @@ with col_scan:
     st.caption(t["scan_tab"])
     cam_on = st.toggle(t["camera_toggle"], value=False, key="camera_on")
     if cam_on:
-        shot = st.camera_input(t["scan_label"], label_visibility="collapsed")
+        shot = st.camera_input(t["scan_label"], label_visibility="collapsed",
+                               resolution="720p")
         if shot is not None:
             ingest_image(shot.getvalue(), t)
-    else:
-        st.caption(t["camera_off_hint"])
 
 localize_native(lang)
+animate_ui()
 
 # ---------------------------------------------------------------------------
 # 输入区
@@ -494,6 +838,7 @@ with st.form("pass_form", clear_on_submit=False):
     st.text_area(
         t["input"], height=110, placeholder=t["placeholder"], key="desc_box",
     )
+    st.caption(t["placeholder"])   # 生成后仍常显示例，不随输入内容消失
     submitted = st.form_submit_button(
         t["generate"], type="primary", use_container_width=True,
     )
@@ -503,11 +848,20 @@ if submitted:
     if not text:
         st.warning(t["empty"])
     else:
-        with st.spinner(t["spinner"]):
-            try:
-                result = ab.analyze_item(text, DIRECTION_CN[dir_idx])
-            except Exception:
-                result = None
+        loading_slot = st.empty()
+        with loading_slot.container():
+            st.markdown(
+                '<div class="loading-card">'
+                '<div class="loading-dots"><span></span><span></span><span></span></div>'
+                f'<div class="loading-text">{esc(t["spinner"])}</div>'
+                '<div class="loading-bar"></div></div>',
+                unsafe_allow_html=True)
+        try:
+            result = ab.analyze_item(text, DIRECTION_CN[dir_idx])
+        except Exception:
+            result = None
+        finally:
+            loading_slot.empty()
         if result is None:
             st.error(t["error"])
         else:
