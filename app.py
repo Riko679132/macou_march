@@ -625,8 +625,11 @@ def animate_ui() -> None:
 
 
 def localize_native(lang: str) -> None:
-    """汉化 Streamlit 内置控件文案（摄像头授权、上传按钮等无法直接配置的英文）。"""
-    mapping = {} if lang == "en" else {
+    """中英切换 + 内置控件文案翻译 + 禁止浏览器自动翻译。
+
+    逻辑注入父页面自身执行，避免组件 iframe 被重渲染后语言切换失效。
+    """
+    zh_map = {
         "This app would like to use your camera.": "此功能需要使用摄像头。",
         "Learn how to allow access.": "了解如何授权使用摄像头。",
         "Take Photo": "拍照",
@@ -646,36 +649,98 @@ def localize_native(lang: str) -> None:
         "Stop": "停止",
         "Skip to main content": "跳到主要内容",
     }
-    js = """
+    # 英文模式：把可能因浏览器自动翻译/旧状态残留的中文 UI 还原成英文
+    en_map = {
+        "此功能需要使用摄像头。": "This app would like to use your camera.",
+        "此应用需要使用摄像头。": "This app would like to use your camera.",
+        "了解如何授权使用摄像头。": "Learn how to allow access.",
+        "拍照": "Take Photo",
+        "重新拍照": "Clear photo",
+        "将文件拖到此处": "Drag and drop file here",
+        "浏览文件": "Browse files",
+        "添加文件": "Add files",
+        "上传": "Upload",
+        "每个文件最大 200MB": "200MB per file",
+        "按 Ctrl+Enter 提交": "Press Ctrl+Enter to submit form",
+        "按 Ctrl+Enter 应用": "Press Ctrl+Enter to apply",
+        "运行中…": "Running...",
+        "停止": "Stop",
+        "跳到主要内容": "Skip to main content",
+        "英文": "English",
+        "英语": "English",
+    }
+    mapping = en_map if lang == "en" else zh_map
+    lang_tag = "en" if lang == "en" else "zh-CN"
+    bootstrap = """
+    <script>
     (function () {
       var w = window.parent, doc = w.document;
-      var M = __MAP__;
-      var P = w.__stI18n || (w.__stI18n = {orig: new WeakMap(), obs: null});
-      P.map = M;
-      function pass() {
-        var walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, null), n;
-        while ((n = walker.nextNode())) {
-          var txt = n.nodeValue && n.nodeValue.trim();
-          if (!txt) continue;
-          var key = P.orig.has(n) ? P.orig.get(n) : txt;
-          var val = P.map[key];
-          if (val === undefined && /^Remove /.test(key)) val = key.replace(/^Remove /, '移除 ');
-          if (val !== undefined) {
-            if (!P.orig.has(n)) P.orig.set(n, key);
-            if (txt !== val) n.nodeValue = n.nodeValue.replace(key, val);
-          } else if (P.orig.has(n)) {
-            var o = P.orig.get(n);
-            if (txt !== o) n.nodeValue = n.nodeValue.replace(txt, o);
+      var P = w.__stI18n || (w.__stI18n = {installed: false, orig: new WeakMap(), obs: null, map: {}});
+      P.map = __MAP__;
+      P.removeZh = __ZH__;
+
+      // 锁定语言并禁止浏览器自动翻译（手机浏览器常把 English 译成"英文"）
+      var meta = doc.querySelector('meta[name="google"]');
+      if (!meta) {
+        meta = doc.createElement('meta');
+        meta.setAttribute('name', 'google');
+        doc.head.appendChild(meta);
+      }
+      meta.setAttribute('content', 'notranslate');
+      doc.documentElement.lang = '__LANG__';
+      doc.documentElement.setAttribute('translate', 'no');
+      if (doc.body) {
+        doc.body.setAttribute('translate', 'no');
+        doc.body.classList.add('notranslate');
+      }
+
+      function runner() {
+        var w = window, doc = document;
+        var P = w.__stI18n || (w.__stI18n = {orig: new WeakMap(), obs: null, map: {}});
+        function pass() {
+          var walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, null), n;
+          while ((n = walker.nextNode())) {
+            var txt = n.nodeValue && n.nodeValue.trim();
+            if (!txt) continue;
+            var key = P.orig.has(n) ? P.orig.get(n) : txt;
+            var val = P.map[key];
+            if (P.removeZh && val === undefined && /^Remove /.test(key)) {
+              val = key.replace(/^Remove /, '移除 ');
+            }
+            if (val !== undefined) {
+              if (!P.orig.has(n)) P.orig.set(n, key);
+              if (txt !== val) n.nodeValue = n.nodeValue.replace(key, val);
+            } else if (P.orig.has(n)) {
+              var o = P.orig.get(n);
+              if (txt !== o) n.nodeValue = n.nodeValue.replace(txt, o);
+            }
           }
         }
+        w.__stI18nPass = pass;
+        if (P.obs) { try { P.obs.disconnect(); } catch (e) {} }
+        P.obs = new w.MutationObserver(pass);
+        P.obs.observe(doc.body, {childList: true, subtree: true, characterData: true});
+        pass();
+        w.setTimeout(pass, 250);
+        w.setTimeout(pass, 900);
       }
-      if (P.obs) { try { P.obs.disconnect(); } catch (e) {} }
-      P.obs = new MutationObserver(pass);
-      P.obs.observe(doc.body, {childList: true, subtree: true, characterData: true});
-      pass();
+
+      if (!P.installed) {
+        P.installed = true;
+        var s = doc.createElement('script');
+        s.textContent = '(' + runner.toString() + ')();';
+        doc.head.appendChild(s);
+      } else if (w.__stI18nPass) {
+        w.__stI18nPass();
+      }
     })();
-    """.replace("__MAP__", json.dumps(mapping, ensure_ascii=False))
-    components.html("<script>%s</script>" % js, height=0)
+    </script>
+    """
+    bootstrap = (bootstrap
+                 .replace("__MAP__", json.dumps(mapping, ensure_ascii=False))
+                 .replace("__ZH__", "true" if lang != "en" else "false")
+                 .replace("__LANG__", lang_tag))
+    components.html(bootstrap, height=0)
 
 
 def render_pass(result: dict, t: dict, direction_label: str) -> None:
@@ -786,6 +851,7 @@ with head_r:
     )
 lang = "en" if lang_choice == "English" else "zh"
 t = STR[lang]
+localize_native(lang)   # 尽早锁定 lang / 禁止自动翻译
 
 st.markdown(
     f'<div class="app-title">{esc(t["title"])}</div>'
@@ -828,7 +894,6 @@ with col_scan:
         if shot is not None:
             ingest_image(shot.getvalue(), t)
 
-localize_native(lang)
 animate_ui()
 
 # ---------------------------------------------------------------------------
